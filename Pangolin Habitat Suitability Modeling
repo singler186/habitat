@@ -1,0 +1,319 @@
+/**************************************************************
+ * 穿山甲棲地適宜度模擬（MaxEnt）— 巴克塔普爾／那加闊
+ * 方法參考：Suwal et al. (2020) Global Ecology and Conservation 23: e01049
+ * 改寫為 Google Earth Engine 版本，解析度 30 m
+ *
+ * 使用方式：
+ *   1. 把穿山甲出現點 CSV（需有 lon, lat 欄位）上傳成 Asset，改第 1 段路徑
+ *   2. 先執行到第 3 段，看共線性結果，再決定第 4 段 SELECTED 要留哪些變數
+ *   3. 全部執行，在 Console 看 AUC、門檻值、面積統計與圖表
+ **************************************************************/
+
+// ============================================================
+// 0. 研究範圍
+// ============================================================
+// 呈現範圍：巴克塔普爾縣界（自己上傳的 shp）
+var bhaktapur = ee.FeatureCollection('projects/ee-singler97/assets/Bhaktapur');
+var bhakGeom = bhaktapur.geometry().dissolve();   // 多個多邊形合成一個
+print('巴克塔普爾 shp 筆數', bhaktapur.size());
+print('巴克塔普爾面積（km²）', bhakGeom.area(1).divide(1e6));
+
+// 訓練範圍：加德滿都谷地東緣＋巴克塔普爾＋卡夫雷西部（可自行調整）
+// 與巴克塔普爾外擴 5 km 的範圍取聯集，確保縣界完整落在訓練範圍內
+var trainAOI = ee.Geometry.Rectangle([85.30, 27.55, 85.70, 27.82])
+  .union(bhakGeom.buffer(5000, 100).bounds(1), 1);
+
+var SCALE = 30;          // 分析解析度（m）
+var UTM = 'EPSG:32645';  // 尼泊爾中部 UTM 45N
+
+Map.centerObject(trainAOI, 11);
+Map.addLayer(trainAOI, {color: '888888'}, '訓練範圍', false);
+
+// ============================================================
+// 1. 出現點來源
+// ============================================================
+// true  = 在 GEE 內依規則產生模擬點（只供測試流程，不是真實紀錄）
+// false = 讀取上傳的 CSV Asset（需有 lon, lat 欄位）
+var USE_SIMULATED = true;
+
+// ★ 真實資料的 Asset 路徑。來源可以是：田野 GPS 洞穴點、論文作者提供的點、GBIF
+var PRESENCE_ASSET = 'projects/ee-singler97/assets/pangolin_presence_sim';
+
+// ============================================================
+// 2. 環境變數（對應論文的地形、土地覆蓋、距離、氣候、土壤變數）
+// ============================================================
+// 地形
+var dem = ee.Image('USGS/SRTMGL1_003').rename('elevation');
+var terrain = ee.Terrain.products(dem);
+var slope = terrain.select('slope');
+var aspectRad = terrain.select('aspect').multiply(Math.PI / 180);
+var northness = aspectRad.cos().rename('northness');   // 坡向轉成連續值，避免 0°/360° 問題
+var eastness = aspectRad.sin().rename('eastness');
+
+// 土地覆蓋（ESA WorldCover 10 m；類別變數）
+// 10 樹林, 20 灌叢, 30 草地, 40 農地, 50 建地, 60 裸地, 80 水域
+var lc = ee.ImageCollection('ESA/WorldCover/v200').first().select('Map').rename('landcover');
+
+// 植生（乾季 Sentinel-2 NDVI 中位數，對應論文的冠層／地被覆蓋）
+var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED');
+var ndvi = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(trainAOI)
+  .filterDate('2023-10-01', '2024-03-31')
+  .linkCollection(csPlus, ['cs'])
+  .map(function (img) {
+    return img.updateMask(img.select('cs').gte(0.6))
+              .normalizedDifference(['B8', 'B4']).rename('ndvi');
+  })
+  .median();
+
+// 人為干擾：離建地距離（論文用離道路、離聚落距離）
+// 若有 OSM 道路 Asset，可仿照下面寫法另外做 dist_road
+var MAXD = 5000;
+var distBuilt = lc.eq(50).distance(ee.Kernel.euclidean(MAXD, 'meters'))
+  .unmask(MAXD).rename('dist_built');
+
+// 離水源距離（MERIT Hydro：上游集水面積 > 1 km² 視為溪流）
+var streams = ee.Image('MERIT/Hydro/v1_0_1').select('upa').gt(1);
+var distWater = streams.distance(ee.Kernel.euclidean(MAXD, 'meters'))
+  .unmask(MAXD).rename('dist_water');
+
+// 氣候（WorldClim ~1 km；論文中貢獻度高的幾個）
+// bio03 等溫性, bio12 年雨量, bio17 最乾季雨量
+var bio = ee.Image('WORLDCLIM/V1/BIO').select(['bio03', 'bio12', 'bio17'])
+  .resample('bilinear');
+
+// 土壤（論文：中等質地土壤洞穴最多）— 表土黏粒含量
+var clay = ee.Image('OpenLandMap/SOL/SOL_CLAY-WFRACTION_USDA-3A1A1A_M/v02')
+  .select('b0').rename('clay');
+
+// ⚠️ 不放碳存量、森林類型、冠層高度：之後要和碳地圖疊圖，放進來會變成循環論證
+var env = ee.Image.cat([dem, slope, northness, eastness, ndvi, lc,
+                        distBuilt, distWater, bio, clay]).clip(trainAOI);
+print('全部環境變數', env.bandNames());
+
+// ============================================================
+// 2b. 產生或讀取出現點，並做空間稀疏化
+// ============================================================
+var presenceRaw;
+if (USE_SIMULATED) {
+  // 模擬規則參考 Suwal et al. (2020) 的田野結果：
+  //  核心棲地（約 80%）：樹林、海拔 1300–2000 m、坡度 15–45°、離建地 ≥ 300 m
+  //  邊緣棲地（約 20%）：森林 200 m 內的灌叢或農地（論文提到穿山甲也會出現在農地）
+  var inElev = dem.gte(1300).and(dem.lte(2000));
+  var core = lc.eq(10).and(inElev).and(slope.gte(15)).and(slope.lte(45))
+    .and(distBuilt.gte(300));
+  var nearForest = lc.eq(10).focalMax({radius: 200, units: 'meters'});
+  var edge = lc.eq(20).or(lc.eq(40)).and(nearForest).and(inElev).and(slope.gte(10));
+
+  function simPoints(mask, n, seed, label) {
+    return mask.selfMask().rename('hab').toInt().stratifiedSample({
+      numPoints: n, classBand: 'hab', region: trainAOI, scale: SCALE,
+      seed: seed, geometries: true, tileScale: 4
+    }).map(function (f) {
+      var c = f.geometry().coordinates();
+      return f.set({lon: c.get(0), lat: c.get(1), habitat: label,
+                    source: 'SIMULATED_TEST_ONLY'});
+    });
+  }
+  presenceRaw = simPoints(core, 64, 11, 'core_forest')
+    .merge(simPoints(edge, 16, 12, 'edge_shrub_crop'));
+
+  Map.addLayer(core.selfMask(), {palette: ['2ca25f']}, '模擬用：核心棲地規則', false);
+  Map.addLayer(edge.selfMask(), {palette: ['fdae61']}, '模擬用：邊緣棲地規則', false);
+
+  // 想把模擬點存成 CSV 看看，到 Tasks 執行這個匯出
+  Export.table.toDrive({
+    collection: presenceRaw.select(['lon', 'lat', 'habitat', 'source'], null, false),
+    description: 'simulated_pangolin_presence_rule_based', fileFormat: 'CSV'
+  });
+} else {
+  var presenceAsset = ee.FeatureCollection(PRESENCE_ASSET);
+  print('Asset 原始筆數（未篩選範圍）', presenceAsset.size());
+  // 不論上傳時有沒有設定 X/Y 欄位，都用 lon、lat 欄位重建點位
+  presenceRaw = presenceAsset.map(function (f) {
+    return ee.Feature(ee.Geometry.Point([ee.Number(f.get('lon')), ee.Number(f.get('lat'))]),
+                      f.toDictionary());
+  }).filterBounds(trainAOI);
+}
+
+// 空間稀疏化：同一個 THIN_M × THIN_M 方格只留一點
+// （原論文用 1 km；我們解析度 30 m，洞穴常成群出現，先用 100 m）
+var THIN_M = 100;
+var thinned = presenceRaw.map(function (f) {
+  var c = f.geometry().transform(UTM, 1).coordinates();
+  var cx = ee.Number(c.get(0)).divide(THIN_M).floor();
+  var cy = ee.Number(c.get(1)).divide(THIN_M).floor();
+  return f.set('cell', cx.format('%d').cat('_').cat(cy.format('%d')));
+}).distinct('cell');
+
+print('出現點數：稀疏化前', presenceRaw.size(), '稀疏化後', thinned.size());
+Map.addLayer(thinned, {color: 'red'}, '出現點（稀疏化後）');
+
+// ============================================================
+// 3. 共線性檢查（論文：|r| > 0.7 擇一刪除）
+// ============================================================
+var CONT = ['elevation', 'slope', 'northness', 'eastness', 'ndvi',
+            'dist_built', 'dist_water', 'bio03', 'bio12', 'bio17', 'clay'];
+var corrSample = env.select(CONT).sample({
+  region: trainAOI, scale: 90, numPixels: 3000, seed: 1
+});
+var pairs = [];
+for (var i = 0; i < CONT.length; i++) {
+  for (var j = i + 1; j < CONT.length; j++) pairs.push([CONT[i], CONT[j]]);
+}
+var corrFC = ee.FeatureCollection(pairs.map(function (p) {
+  var r = ee.Number(corrSample.reduceColumns(
+    ee.Reducer.pearsonsCorrelation(), p).get('correlation'));
+  return ee.Feature(null, {var_a: p[0], var_b: p[1], r: r, abs_r: r.abs()});
+}));
+print('|r| > 0.7 的變數組合（每組刪掉一個）',
+      corrFC.filter(ee.Filter.gt('abs_r', 0.7)).sort('abs_r', false));
+
+// ============================================================
+// 4. 選定變數（★ 看完第 3 段結果再修改）
+// ============================================================
+// 小範圍內，氣候變數通常和海拔高度相關（r > 0.9），預設先不放
+var SELECTED = ['elevation', 'slope', 'northness', 'ndvi', 'landcover',
+                'dist_built', 'dist_water', 'clay'];
+var envSel = env.select(SELECTED);
+
+// ============================================================
+// 5. 訓練／測試資料
+// ============================================================
+var presence = thinned.map(function (f) { return f.set('presence', 1); })
+  .randomColumn('rand', 7);
+var background = ee.FeatureCollection.randomPoints({
+  region: trainAOI, points: 5000, seed: 42
+}).map(function (f) { return f.set('presence', 0); }).randomColumn('rand', 8);
+
+// 75% 訓練、25% 測試
+var presTrain = presence.filter(ee.Filter.lt('rand', 0.75));
+var presTest  = presence.filter(ee.Filter.gte('rand', 0.75));
+var bgTrain   = background.filter(ee.Filter.lt('rand', 0.75));
+var bgTest    = background.filter(ee.Filter.gte('rand', 0.75));
+
+var trainSamples = envSel.sampleRegions({
+  collection: presTrain.merge(bgTrain),
+  properties: ['presence'], scale: SCALE, tileScale: 4
+});
+print('訓練樣本數（出現＋背景）', trainSamples.size());
+
+// ============================================================
+// 6. MaxEnt 模型
+// ============================================================
+function makeMaxent(vars) {
+  return ee.Classifier.amnhMaxent({
+    categoricalNames: vars.indexOf('landcover') >= 0 ? ['landcover'] : null,
+    outputFormat: 'logistic',   // 與論文 MaxEnt 3.4.1 的 logistic 輸出一致
+    betaMultiplier: 1,
+    seed: 42
+  }).train({features: trainSamples, classProperty: 'presence', inputProperties: vars});
+}
+var maxent = makeMaxent(SELECTED);
+var suit = envSel.classify(maxent).select(0).rename('suitability');
+
+// ============================================================
+// 7. 驗證：ROC / AUC / 門檻值（最大化 sensitivity + specificity）
+// ============================================================
+function rocTable(presFC, bgFC) {
+  var nP = presFC.size(), nB = bgFC.size();
+  return ee.FeatureCollection(ee.List.sequence(0, 1, 0.01).map(function (t) {
+    t = ee.Number(t);
+    var tpr = presFC.filter(ee.Filter.gte('suitability', t)).size().divide(nP);
+    var fpr = bgFC.filter(ee.Filter.gte('suitability', t)).size().divide(nB);
+    return ee.Feature(null, {t: t, tpr: tpr, fpr: fpr, tss: ee.Number(tpr).subtract(fpr)});
+  }));
+}
+function aucFrom(roc) {
+  var fpr = roc.aggregate_array('fpr'), tpr = roc.aggregate_array('tpr');
+  var n = fpr.size();
+  var parts = ee.List.sequence(0, n.subtract(2)).map(function (k) {
+    k = ee.Number(k);
+    var dx = ee.Number(fpr.get(k)).subtract(fpr.get(k.add(1)));
+    var y = ee.Number(tpr.get(k)).add(tpr.get(k.add(1))).divide(2);
+    return dx.multiply(y);
+  });
+  var tail = ee.Number(fpr.get(n.subtract(1)))
+    .multiply(ee.Number(tpr.get(n.subtract(1))).divide(2));
+  return ee.Number(parts.reduce(ee.Reducer.sum())).add(tail);
+}
+
+var rocTest = rocTable(
+  suit.sampleRegions({collection: presTest, scale: SCALE}),
+  suit.sampleRegions({collection: bgTest, scale: SCALE}));
+var rocTrain = rocTable(
+  suit.sampleRegions({collection: presTrain, scale: SCALE}),
+  suit.sampleRegions({collection: bgTrain, scale: SCALE}));
+
+print('AUC（訓練）', aucFrom(rocTrain));
+print('AUC（測試）— 論文標準：> 0.75 可接受，論文本身 0.917', aucFrom(rocTest));
+print(ui.Chart.feature.byFeature(rocTest, 'fpr', ['tpr'])
+  .setChartType('ScatterChart')
+  .setOptions({title: 'ROC 曲線（測試資料）', hAxis: {title: '1 - Specificity'},
+               vAxis: {title: 'Sensitivity'}, pointSize: 3}));
+
+var thr = ee.Number(rocTest.sort('tss', false).first().get('t'));
+print('門檻值（max sensitivity + specificity；論文為 0.22）', thr);
+
+// ============================================================
+// 8. 分級（論文：低 門檻–0.5、中 0.5–0.75、高 > 0.75）
+// ============================================================
+var above = suit.gte(thr);
+var classes = ee.Image(0)
+  .where(above, 1)
+  .where(above.and(suit.gte(0.5)), 2)
+  .where(above.and(suit.gte(0.75)), 3)
+  .rename('class').clip(trainAOI);
+
+var suitPal = ['440154', '3b528b', '21918c', '5ec962', 'fde725'];
+Map.addLayer(suit, {min: 0, max: 1, palette: suitPal}, '適宜度（0–1）');
+Map.addLayer(classes.selfMask(), {min: 1, max: 3, palette: ['fee391', 'fe9929', 'cc4c02']},
+             '適宜度分級（低／中／高）', false);
+Map.addLayer(bhaktapur.style({color: '000000', fillColor: '00000000', width: 2}), {}, '巴克塔普爾');
+
+// 巴克塔普爾各級面積（km²）：0 不適宜, 1 低, 2 中, 3 高
+var areaStats = ee.Image.pixelArea().divide(1e6).addBands(classes).reduceRegion({
+  reducer: ee.Reducer.sum().group({groupField: 1, groupName: 'class'}),
+  geometry: bhakGeom, scale: SCALE, maxPixels: 1e10
+});
+print('巴克塔普爾各級面積（km²）', areaStats.get('groups'));
+
+// ============================================================
+// 9. 反應曲線：適宜度 vs 海拔（論文全國尺度高峰在 1150 m）
+// ============================================================
+var curve = suit.addBands(env.select('elevation')).sample({
+  region: trainAOI, scale: 90, numPixels: 2000, seed: 3
+});
+print(ui.Chart.feature.byFeature(curve, 'elevation', ['suitability'])
+  .setChartType('ScatterChart')
+  .setOptions({title: '適宜度 vs 海拔', hAxis: {title: '海拔 (m)'},
+               vAxis: {title: '適宜度'}, pointSize: 2}));
+
+// ============================================================
+// 10.（可選）變數重要性：逐一拿掉變數，看測試 AUC 掉多少
+// ============================================================
+var RUN_JACKKNIFE = false;   // 改 true 執行，較耗時
+if (RUN_JACKKNIFE) {
+  var jk = ee.FeatureCollection(SELECTED.map(function (v) {
+    var others = SELECTED.filter(function (x) { return x !== v; });
+    var s = env.select(others).classify(makeMaxent(others)).select(0).rename('suitability');
+    var auc = aucFrom(rocTable(
+      s.sampleRegions({collection: presTest, scale: SCALE}),
+      s.sampleRegions({collection: bgTest, scale: SCALE})));
+    return ee.Feature(null, {removed: v, test_auc: auc});
+  }));
+  print('拿掉各變數後的測試 AUC（掉越多＝越重要）', jk.sort('test_auc'));
+}
+
+// ============================================================
+// 11. 匯出（之後和 GEDI 碳地圖疊圖用）
+// ============================================================
+Export.image.toDrive({
+  image: suit.clip(bhakGeom), description: 'pangolin_suitability_bhaktapur',
+  region: bhakGeom, scale: SCALE, crs: UTM, maxPixels: 1e10
+});
+Export.image.toDrive({
+  image: classes.clip(bhakGeom).toByte(), description: 'pangolin_classes_bhaktapur',
+  region: bhakGeom, scale: SCALE, crs: UTM, maxPixels: 1e10
+});
+// 也可以改成 Export.image.toAsset，直接在 GEE 內與碳地圖疊合
