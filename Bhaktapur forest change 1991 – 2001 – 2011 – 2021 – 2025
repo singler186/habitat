@@ -1,0 +1,214 @@
+// =====================================================================
+// Bhaktapur forest change 1991 – 2001 – 2011 – 2021 – 2025 (Landsat, 30 m)
+//
+// Method (consistent across all years):
+//  1. Dry-season (Oct–Apr) Landsat C2 L2 composites, ±1 yr window
+//     L5/L7 harmonised to Landsat 8 OLI (Roy et al., 2016)
+//  2. Random Forest trained ONCE on the 2021 composite, labels from
+//     ESA WorldCover 2021 (tree cover vs non-tree), then applied to every year
+//  3. Forest area per municipality per year → CSV
+//  4. Exports: yearly forest stack, 1991→2025 change map, CSV for charts
+// =====================================================================
+
+// ---------- 0. Boundaries ----------
+var district = ee.FeatureCollection('projects/ee-singler97/assets/Bhaktapur');
+var region = district.geometry();
+
+// Four municipality boundaries (separate assets) → one collection with a clean name field.
+// Each asset is dissolved into a single feature so every municipality = one row in the CSV.
+var MUNI_ASSETS = {
+  'Changunarayan':   'projects/ee-singler97/assets/Changunarayan',
+  'Madhyapur Thimi': 'projects/ee-singler97/assets/Madhyapur_Thimi',
+  'Bhaktapur':       'projects/ee-singler97/assets/Bhaktaput_city',
+  'Suryabinayak':    'projects/ee-singler97/assets/Suryabinayak'
+};
+var NAME_FIELD = 'muni_name';
+var municipalities = ee.FeatureCollection(Object.keys(MUNI_ASSETS).map(function(name) {
+  var geom = ee.FeatureCollection(MUNI_ASSETS[name]).geometry().dissolve(1);
+  return ee.Feature(geom, {muni_name: name});
+}));
+
+Map.centerObject(district, 12);
+print('Municipalities', municipalities.aggregate_array(NAME_FIELD));
+// Check: areas should be ≈ Changunarayan 63, Madhyapur Thimi 11.1, Bhaktapur 6.6, Suryabinayak 42.4 km²
+print('Municipality area (km²)', municipalities.map(function(f) {
+  return ee.Feature(null, {name: f.get(NAME_FIELD), area_km2: f.geometry().area(1).divide(1e6)});
+}));
+
+var YEARS = [1991, 2001, 2011, 2021, 2025];
+
+// ---------- 1. Landsat Collection 2 Level 2 ----------
+function maskAndScale(img) {
+  var qa = img.select('QA_PIXEL');
+  var clear = qa.bitwiseAnd(1 << 1).eq(0)   // dilated cloud
+    .and(qa.bitwiseAnd(1 << 3).eq(0))        // cloud
+    .and(qa.bitwiseAnd(1 << 4).eq(0))        // cloud shadow
+    .and(qa.bitwiseAnd(1 << 5).eq(0));       // snow
+  var sr = img.select('SR_B.').multiply(0.0000275).add(-0.2);
+  return img.addBands(sr, null, true).updateMask(clear);
+}
+
+var BANDS = ['blue', 'green', 'red', 'nir', 'swir1', 'swir2'];
+
+function prepTM(img) {   // Landsat 5 / 7 → harmonised to OLI
+  var x = maskAndScale(img).select(['SR_B1','SR_B2','SR_B3','SR_B4','SR_B5','SR_B7'], BANDS);
+  var slopes = ee.Image.constant([0.8474, 0.8483, 0.9047, 0.8462, 0.8937, 0.9071]);
+  var itcps  = ee.Image.constant([0.0003, 0.0088, 0.0061, 0.0412, 0.0254, 0.0172]);
+  return x.multiply(slopes).add(itcps).rename(BANDS)
+          .copyProperties(img, ['system:time_start']);
+}
+function prepOLI(img) {  // Landsat 8 / 9
+  return maskAndScale(img).select(['SR_B2','SR_B3','SR_B4','SR_B5','SR_B6','SR_B7'], BANDS)
+          .copyProperties(img, ['system:time_start']);
+}
+
+var L5 = ee.ImageCollection('LANDSAT/LT05/C02/T1_L2').map(prepTM);
+var L7 = ee.ImageCollection('LANDSAT/LE07/C02/T1_L2').map(prepTM);
+var L8 = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2').map(prepOLI);
+var L9 = ee.ImageCollection('LANDSAT/LC09/C02/T1_L2').map(prepOLI);
+
+// Sensor choice per year (avoid L7 SLC-off where possible)
+function sensorsFor(year) {
+  if (year <= 1999) return L5;
+  if (year <= 2003) return L5.merge(L7);
+  if (year <= 2012) return L5.merge(L7);
+  if (year <= 2021) return L8;
+  return L8.merge(L9);
+}
+
+// Dry season Oct (year−1) … Apr (year+1), months Oct–Apr only
+function composite(year) {
+  var col = sensorsFor(year)
+    .filterBounds(region)
+    .filterDate(ee.Date.fromYMD(year - 1, 10, 1), ee.Date.fromYMD(year + 1, 5, 1))
+    .filter(ee.Filter.calendarRange(10, 4, 'month'));
+  var img = col.median().clip(region);
+  var ndvi = img.normalizedDifference(['nir', 'red']).rename('NDVI');
+  var ndmi = img.normalizedDifference(['nir', 'swir1']).rename('NDMI');
+  var nbr  = img.normalizedDifference(['nir', 'swir2']).rename('NBR');
+  return img.addBands([ndvi, ndmi, nbr])
+            .set('year', year, 'n_images', col.size());
+}
+
+var dem = ee.Image('USGS/SRTMGL1_003');
+var terrain = ee.Terrain.products(dem).select(['elevation', 'slope']).clip(region);
+function features(year) { return composite(year).addBands(terrain); }
+
+// ---------- 2. Train Random Forest on 2021 ----------
+var wc = ee.ImageCollection('ESA/WorldCover/v200').first().clip(region);
+// Erode labels by 1 pixel (30 m) so training avoids mixed edge pixels
+var treeCore    = wc.eq(10).focalMin(30, 'square', 'meters');
+var nonTreeCore = wc.neq(10).focalMin(30, 'square', 'meters');
+// 1 = forest, 0 = non-forest, masked = edge pixels (not used for training)
+var label = wc.eq(10).toByte()
+          .updateMask(treeCore.or(nonTreeCore))
+          .rename('forest');
+
+var f2021 = features(2021);
+var samples = f2021.addBands(label).stratifiedSample({
+  numPoints: 1500, classBand: 'forest', region: region,
+  scale: 30, seed: 1, tileScale: 4
+}).randomColumn('rand', 1);
+
+print('Training samples per class (0 = non-forest, 1 = forest)', samples.aggregate_histogram('forest'));
+
+var trainSet = samples.filter(ee.Filter.lt('rand', 0.7));
+var testSet  = samples.filter(ee.Filter.gte('rand', 0.7));
+var inputBands = f2021.bandNames();
+
+var rf = ee.Classifier.smileRandomForest(150)
+  .train({features: trainSet, classProperty: 'forest', inputProperties: inputBands});
+
+var cm = testSet.classify(rf).errorMatrix('forest', 'classification');
+print('2021 hold-out accuracy vs WorldCover', cm.accuracy(), 'Kappa', cm.kappa());
+
+// ---------- 3. Classify every year ----------
+var forestByYear = YEARS.map(function(y) {
+  var f = features(y);
+  print('Landsat images used for ' + y, f.get('n_images'));
+  return f.classify(rf).rename('forest_' + y)
+          .focalMode(1, 'square', 'pixels')   // 3×3 majority, removes noise
+          .toByte();
+});
+var forestStack = ee.Image.cat(forestByYear);   // bands forest_1991 … forest_2025
+
+// ---------- 4. Display ----------
+var visF = {min: 0, max: 1, palette: ['f2f2f2', '1a7f37']};
+YEARS.forEach(function(y, i) {
+  Map.addLayer(forestStack.select('forest_' + y), visF, 'Forest ' + y, i === YEARS.length - 1);
+});
+
+// Change 1991 → 2025: 1 stable forest, 2 loss, 3 gain, 0 stable non-forest
+var f0 = forestStack.select('forest_1991');
+var f1 = forestStack.select('forest_2025');
+var change = ee.Image(0)
+  .where(f0.eq(1).and(f1.eq(1)), 1)
+  .where(f0.eq(1).and(f1.eq(0)), 2)
+  .where(f0.eq(0).and(f1.eq(1)), 3)
+  .rename('change_1991_2025').toByte().clip(region);
+Map.addLayer(change.selfMask(), {min: 1, max: 3, palette: ['1a7f37', 'd62728', '4fa3e0']},
+             'Change 1991→2025 (green stable, red loss, blue gain)');
+Map.addLayer(ee.Image().paint(municipalities, 0, 1.5), {palette: 'black'}, 'Municipalities');
+
+// ---------- 5. Forest area per municipality per year (km²) ----------
+var rows = ee.FeatureCollection(YEARS.map(function(y) {
+  var areaImg = ee.Image.pixelArea().divide(1e6)
+    .multiply(forestStack.select('forest_' + y)).rename('forest_km2')
+    .addBands(ee.Image.pixelArea().divide(1e6).rename('total_km2'));
+  return areaImg.reduceRegions({
+    collection: municipalities, reducer: ee.Reducer.sum(),
+    scale: 30, tileScale: 4
+  }).map(function(f) {
+    return ee.Feature(null, {
+      municipality: f.get(NAME_FIELD),
+      year: y,
+      forest_km2: f.get('forest_km2'),
+      total_km2: f.get('total_km2'),
+      forest_pct: ee.Number(f.get('forest_km2')).divide(f.get('total_km2')).multiply(100)
+    });
+  });
+})).flatten();
+print('Forest area by municipality & year', rows);
+
+// District-wide chart
+var districtRows = YEARS.map(function(y) {
+  var a = ee.Image.pixelArea().divide(1e6).multiply(forestStack.select('forest_' + y))
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: region, scale: 30,
+                   maxPixels: 1e13, tileScale: 4}).values().get(0);
+  return ee.Feature(null, {year: y, forest_km2: a});
+});
+print(ui.Chart.feature.byFeature(ee.FeatureCollection(districtRows), 'year', 'forest_km2')
+  .setChartType('LineChart')
+  .setOptions({title: 'Bhaktapur District forest area (km²)', pointSize: 5,
+               hAxis: {format: '####'}, vAxis: {minValue: 0}}));
+
+// ---------- 6. Exports ----------
+Export.table.toDrive({
+  collection: rows,
+  description: 'Bhaktapur_forest_by_municipality_1991_2025',
+  folder: 'GEE_exports', fileFormat: 'CSV',
+  selectors: ['municipality', 'year', 'forest_km2', 'total_km2', 'forest_pct']
+});
+
+Export.image.toDrive({
+  image: forestStack.unmask(255).clip(region),
+  description: 'Bhaktapur_forest_1991_2025_stack',
+  folder: 'GEE_exports', fileNamePrefix: 'Bhaktapur_forest_1991_2025_stack',
+  region: region, scale: 30, crs: 'EPSG:32645', maxPixels: 1e13,
+  formatOptions: {noData: 255}
+});
+
+Export.image.toDrive({
+  image: change,
+  description: 'Bhaktapur_forest_change_1991_2025',
+  folder: 'GEE_exports', fileNamePrefix: 'Bhaktapur_forest_change_1991_2025',
+  region: region, scale: 30, crs: 'EPSG:32645', maxPixels: 1e13,
+  formatOptions: {noData: 0}
+});
+
+// =====================================================================
+// QGIS
+//  • Stack: 5 bands (1991, 2001, 2011, 2021, 2025); 1 = forest, 0 = non-forest
+//    → Symbology: Paletted/Unique values on one band per map panel
+//  • Change map: 1 Stable forest #1a7f37 | 2 Forest loss #d62728 | 3 Forest gain #4fa3e0
+// =====================================================================
