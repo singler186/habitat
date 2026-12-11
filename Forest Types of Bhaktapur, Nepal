@@ -1,0 +1,175 @@
+// =====================================================================
+// Bhaktapur forest-type map 2025 — rule-based (no training points needed)
+// Classes: 1 Subtropical Broadleaf (Schima–Castanopsis)
+//          2 Montane Oak (Quercus)
+//          3 Chir Pine (Pinus roxburghii)
+//          4 Secondary Mixed / Alder (Alnus nepalensis)
+//          0 = non-forest / NoData
+//
+// Decision rules (applied in this order):
+//   Forest   : ESA WorldCover tree cover AND monsoon NDVI ≥ FOREST_NDVI
+//   Oak      : elevation ≥ OAK_MIN_ELEV and north-/east-facing (moist) slope
+//   Alder    : strong winter leaf loss (NDVI_wet − NDVI_winter ≥ ALDER_DROP)
+//              — Alnus nepalensis is winter-deciduous; others are evergreen
+//   Pine     : needle-leaf signature = low NIR in winter (bottom PINE_NIR_PCT %
+//              of forest pixels) on drier, sun-facing slopes
+//   Broadleaf: all remaining evergreen forest
+// All thresholds are in section 1 so they can be tuned and reported.
+// =====================================================================
+
+// ---------- 0. Study area ----------
+var bhaktapur = ee.FeatureCollection('projects/ee-singler97/assets/Bhaktapur');
+var region = bhaktapur.geometry();
+Map.centerObject(bhaktapur, 12);
+print('Study area (ha) — district should be ≈ 11,900 ha', region.area(1).divide(1e4));
+
+// ---------- 1. Tunable parameters ----------
+var FOREST_NDVI   = 0.55;  // monsoon NDVI floor for closed forest
+var OAK_MIN_ELEV  = 1800;  // m; oak belt on Nagarkot / Changunarayan ridges
+var OAK_NORTHNESS = -0.2;  // cos(aspect) > this = not strongly south-facing
+var ALDER_DROP    = 0.15;  // NDVI loss from monsoon to winter
+var PINE_NIR_PCT  = 30;    // pine = darkest X % of forest in winter NIR
+var PINE_SOUTH    = 0.3;   // cos(aspect) < this = sun-facing slope (pine habitat)
+
+// ---------- 2. Sentinel-2 seasonal composites ----------
+var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED');
+var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED');
+
+function s2Composite(start, end) {
+  return s2.filterBounds(region).filterDate(start, end)
+    .linkCollection(csPlus, ['cs_cdf'])
+    .map(function(img) {
+      return img.updateMask(img.select('cs_cdf').gte(0.6))
+                .select(['B2','B3','B4','B5','B8','B11','B12'])
+                .divide(10000);
+    })
+    .median()
+    .clip(region);
+}
+
+// Winter (alder leafless, other types evergreen): Jan–Feb + Dec 2025
+var winter = s2Composite('2025-01-01', '2025-03-01')
+  .blend(s2Composite('2025-12-01', '2026-01-01'));
+// Monsoon / late monsoon (full canopy)
+var wet = s2Composite('2025-07-01', '2025-10-31');
+
+var ndviWinter = winter.normalizedDifference(['B8', 'B4']).rename('NDVI_winter');
+var ndviWet    = wet.normalizedDifference(['B8', 'B4']).rename('NDVI_wet');
+var ndviDrop   = ndviWet.subtract(ndviWinter).rename('NDVI_drop');
+var nirWinter  = winter.select('B8').rename('NIR_winter');
+
+// ---------- 3. Terrain ----------
+var dem = ee.Image('USGS/SRTMGL1_003').clip(region);
+var elev = dem.rename('elevation');
+var aspect = ee.Terrain.aspect(dem);
+var northness = aspect.multiply(Math.PI / 180).cos().rename('northness'); // +1 N, −1 S
+
+// ---------- 4. Forest mask ----------
+var worldcover = ee.ImageCollection('ESA/WorldCover/v200').first().clip(region);
+var forest = worldcover.eq(10).and(ndviWet.gte(FOREST_NDVI));
+
+// ---------- 5. Data-driven pine threshold (percentile of winter NIR in forest) ----------
+var nirStats = nirWinter.updateMask(forest).reduceRegion({
+  reducer: ee.Reducer.percentile([PINE_NIR_PCT]),
+  geometry: region, scale: 10, maxPixels: 1e13, tileScale: 4
+});
+var pineNirThr = ee.Number(nirStats.values().get(0));
+print('Pine NIR threshold (winter B8 reflectance)', pineNirThr);
+
+// ---------- 6. Rule-based classification ----------
+var isOak   = forest.and(elev.gte(OAK_MIN_ELEV)).and(northness.gt(OAK_NORTHNESS));
+var isAlder = forest.and(isOak.not()).and(ndviDrop.gte(ALDER_DROP));
+var isPine  = forest.and(isOak.not()).and(isAlder.not())
+                    .and(nirWinter.lt(pineNirThr))
+                    .and(northness.lt(PINE_SOUTH));
+
+var classified = ee.Image(0)
+  .where(forest, 1)      // default: Subtropical Broadleaf
+  .where(isPine, 3)
+  .where(isAlder, 4)
+  .where(isOak, 2)
+  .rename('forest_type')
+  .clip(region);
+
+// Smooth salt-and-pepper pixels (3×3 majority), keep forest footprint
+classified = classified.focalMode(1, 'square', 'pixels').updateMask(forest).toByte();
+
+// ---------- 7. Display ----------
+var classNames  = ['Subtropical Broadleaf', 'Montane Oak', 'Chir Pine', 'Secondary Mixed / Alder'];
+var classColors = ['257de0', 'f47230', '00b894', 'f2a600'];
+Map.addLayer(wet.select(['B4','B3','B2']), {min: 0, max: 0.15}, 'S2 monsoon true colour', false);
+Map.addLayer(ndviDrop.updateMask(forest), {min: 0, max: 0.3, palette: ['white', 'brown']}, 'NDVI drop (alder cue)', false);
+Map.addLayer(classified, {min: 1, max: 4, palette: classColors}, 'Forest type 2025');
+Map.addLayer(ee.Image().paint(bhaktapur, 0, 2), {palette: 'black'}, 'Boundary');
+
+// Legend
+var legend = ui.Panel({style: {position: 'bottom-left', padding: '8px'}});
+legend.add(ui.Label('Forest type 2025', {fontWeight: 'bold'}));
+classNames.forEach(function(name, i) {
+  legend.add(ui.Panel([
+    ui.Label('', {backgroundColor: '#' + classColors[i], padding: '8px', margin: '0 6px 4px 0'}),
+    ui.Label(name, {margin: '0 0 4px 0'})
+  ], ui.Panel.Layout.Flow('horizontal')));
+});
+Map.add(legend);
+
+// ---------- 8. Area per class (ha) ----------
+var areaStats = ee.Image.pixelArea().divide(1e4).addBands(classified)
+  .reduceRegion({
+    reducer: ee.Reducer.sum().group({groupField: 1, groupName: 'class'}),
+    geometry: region, scale: 10, maxPixels: 1e13, tileScale: 4
+  });
+var areaTable = ee.FeatureCollection(ee.List(areaStats.get('groups')).map(function(g) {
+  g = ee.Dictionary(g);
+  var c = ee.Number(g.get('class')).int();
+  return ee.Feature(null, {
+    class: c,
+    name: ee.List(classNames).get(c.subtract(1)),
+    area_ha: ee.Number(g.get('sum'))
+  });
+}));
+print('Area by forest type (ha)', areaTable);
+print('Total forest (ha)', areaTable.aggregate_sum('area_ha'));
+
+// ---------- 9. Exports ----------
+// (a) Forest-type raster for QGIS
+Export.image.toDrive({
+  image: classified.unmask(0),
+  description: 'Bhaktapur_ForestType_2025',
+  folder: 'GEE_exports',
+  fileNamePrefix: 'Bhaktapur_ForestType_2025',
+  region: region, scale: 10, crs: 'EPSG:32645',
+  maxPixels: 1e13, fileFormat: 'GeoTIFF',
+  formatOptions: {noData: 0}
+});
+
+// (b) Area table (CSV) → feed into the carbon calculation
+Export.table.toDrive({
+  collection: areaTable,
+  description: 'Bhaktapur_ForestType_area_2025',
+  folder: 'GEE_exports',
+  fileFormat: 'CSV',
+  selectors: ['class', 'name', 'area_ha']
+});
+
+// (c) Validation points: 30 random points per class.
+//     Open in Google Earth Pro / QGIS with high-res imagery, record the
+//     true type in a new column, then compute accuracy for the report.
+var valPoints = classified.stratifiedSample({
+  numPoints: 30, classBand: 'forest_type', region: region,
+  scale: 10, seed: 7, geometries: true, tileScale: 4
+});
+Export.table.toDrive({
+  collection: valPoints,
+  description: 'Bhaktapur_ForestType_validation_points',
+  folder: 'GEE_exports',
+  fileFormat: 'SHP'
+});
+
+// =====================================================================
+// QGIS styling: Symbology → Paletted/Unique values → Classify
+//   1 Subtropical Broadleaf     #257de0
+//   2 Montane Oak               #f47230
+//   3 Chir Pine                 #00b894
+//   4 Secondary Mixed / Alder   #f2a600
+// =====================================================================
